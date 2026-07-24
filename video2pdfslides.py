@@ -25,6 +25,28 @@ VAR_THRESHOLD = 16               # Threshold on the squared Mahalanobis distance
 DETECT_SHADOWS = False            # If true, the algorithm will detect shadows and mark them.
 MIN_PERCENT = 0.1                # min % of diff between foreground and background to detect if motion has stopped
 MAX_PERCENT = 3                  # max % of diff between foreground and background to detect if frame is still in motion
+# Mean absolute pixel difference (0-255) vs last saved slide. Lower = stricter uniqueness.
+DUPLICATE_DIFF_THRESHOLD = 3.0
+COMPARE_SIZE = (64, 64)
+
+
+def frame_fingerprint(frame):
+    """Compact grayscale fingerprint for near-duplicate comparison."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    return cv2.resize(gray, COMPARE_SIZE, interpolation=cv2.INTER_AREA)
+
+
+def mean_abs_diff(fingerprint_a, fingerprint_b):
+    """Average absolute difference between two fingerprints (0 identical, up to 255)."""
+    return float(cv2.absdiff(fingerprint_a, fingerprint_b).mean())
+
+
+def is_duplicate_of_last(fingerprint, last_fingerprint, threshold):
+    if last_fingerprint is None:
+        return False, None
+    diff = mean_abs_diff(fingerprint, last_fingerprint)
+    return diff < threshold, diff
 
 
 def get_frames(video_path):
@@ -63,7 +85,7 @@ def get_frames(video_path):
  
 
 
-def detect_unique_screenshots(video_path, output_folder_screenshot_path):
+def detect_unique_screenshots(video_path, output_folder_screenshot_path, diff_threshold=DUPLICATE_DIFF_THRESHOLD):
     ''''''
     # Initialize fgbg a Background object with Parameters
     # history = The number of frames history that effects the background subtractor
@@ -78,6 +100,10 @@ def detect_unique_screenshots(video_path, output_folder_screenshot_path):
     (W, H) = (None, None)
 
     screenshoots_count = 0
+    skipped_duplicates = 0
+    last_fingerprint = None
+    print(f'duplicate diff threshold: {diff_threshold}')
+
     for frame_count, frame_time, frame in get_frames(video_path):
         orig = frame.copy() # clone the original frame (so we can save it later), 
         frame = imutils.resize(frame, width=600) # resize the frame
@@ -98,11 +124,25 @@ def detect_unique_screenshots(video_path, output_folder_screenshot_path):
 
         if p_diff < MIN_PERCENT and not captured and frame_count > WARMUP:
             captured = True
+            fingerprint = frame_fingerprint(orig)
+            is_duplicate, diff = is_duplicate_of_last(fingerprint, last_fingerprint, diff_threshold)
+            if is_duplicate:
+                skipped_duplicates += 1
+                print(
+                    f"skipping near-duplicate at {round(frame_time/60, 2)} min "
+                    f"(diff={diff:.2f} < {diff_threshold})"
+                )
+                continue
+
             filename = f"{screenshoots_count:03}_{round(frame_time/60, 2)}.png"
 
             path = os.path.join(output_folder_screenshot_path, filename)
-            print("saving {}".format(path))
+            if diff is not None:
+                print(f"saving {path} (diff={diff:.2f})")
+            else:
+                print(f"saving {path}")
             cv2.imwrite(path, orig)
+            last_fingerprint = fingerprint
             screenshoots_count += 1
 
         # otherwise, either the scene is changing or we're still in warmup
@@ -111,6 +151,7 @@ def detect_unique_screenshots(video_path, output_folder_screenshot_path):
         elif captured and p_diff >= MAX_PERCENT:
             captured = False
     print(f'{screenshoots_count} screenshots Captured!')
+    print(f'{skipped_duplicates} near-duplicate candidates skipped')
     print(f'Time taken {time.time()-start_time}s')
     return 
 
@@ -157,14 +198,29 @@ if __name__ == "__main__":
 #     output_folder_screenshot_path = initialize_output_folder(video_path)
     
     
-    parser = argparse.ArgumentParser("video_path")
+    parser = argparse.ArgumentParser(
+        description="Convert a presentation video into unique PDF slides"
+    )
     parser.add_argument("video_path", help="path of video to be converted to pdf slides", type=str)
+    parser.add_argument(
+        "--diff-threshold",
+        type=float,
+        default=DUPLICATE_DIFF_THRESHOLD,
+        help=(
+            "mean absolute pixel difference vs last saved slide; "
+            f"lower is stricter (default: {DUPLICATE_DIFF_THRESHOLD})"
+        ),
+    )
     args = parser.parse_args()
     video_path = args.video_path
 
     print('video_path', video_path)
     output_folder_screenshot_path = initialize_output_folder(video_path)
-    detect_unique_screenshots(video_path, output_folder_screenshot_path)
+    detect_unique_screenshots(
+        video_path,
+        output_folder_screenshot_path,
+        diff_threshold=args.diff_threshold,
+    )
 
     print('Please Manually verify screenshots and delete duplicates')
     while True:
