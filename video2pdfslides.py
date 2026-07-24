@@ -6,10 +6,17 @@ import shutil
 import img2pdf
 import glob
 import argparse
+from pathlib import Path
 
 ############# Define constants
 
-OUTPUT_SLIDES_DIR = f"./output"
+OUTPUT_SLIDES_DIR = Path("output")
+
+
+def video_stem(video_path):
+    """Return the video filename without extension (Windows-safe)."""
+    # Normalize separators so paths like .\\input\\file.mp4 work on all OSes.
+    return Path(str(video_path).replace("\\", "/")).stem
 
 FRAME_RATE = 3                   # no.of frames per second that needs to be processed, fewer the count faster the speed
 WARMUP = FRAME_RATE              # initial number of frames to be skipped
@@ -109,24 +116,36 @@ def detect_unique_screenshots(video_path, output_folder_screenshot_path):
 
 
 def initialize_output_folder(video_path):
-    '''Clean the output folder if already exists'''
-    output_folder_screenshot_path = f"{OUTPUT_SLIDES_DIR}/{video_path.rsplit('/')[-1].split('.')[0]}"
+    '''Clean the per-video output folder if already exists'''
+    stem = video_stem(video_path)
+    if not stem:
+        raise ValueError(f'unable to derive output name from video path: {video_path}')
 
-    if os.path.exists(output_folder_screenshot_path):
+    output_folder_screenshot_path = OUTPUT_SLIDES_DIR / stem
+
+    # Never delete the top-level output directory itself.
+    if output_folder_screenshot_path.resolve() == OUTPUT_SLIDES_DIR.resolve():
+        raise ValueError(f'refusing to delete top-level output directory for path: {video_path}')
+
+    if output_folder_screenshot_path.exists():
         shutil.rmtree(output_folder_screenshot_path)
 
-    os.makedirs(output_folder_screenshot_path, exist_ok=True)
+    output_folder_screenshot_path.mkdir(parents=True, exist_ok=True)
     print('initialized output folder', output_folder_screenshot_path)
-    return output_folder_screenshot_path
+    return str(output_folder_screenshot_path)
 
 
-def convert_screenshots_to_pdf(output_folder_screenshot_path):
-    output_pdf_path = f"{OUTPUT_SLIDES_DIR}/{video_path.rsplit('/')[-1].split('.')[0]}" + '.pdf'
+def convert_screenshots_to_pdf(video_path, output_folder_screenshot_path):
+    OUTPUT_SLIDES_DIR.mkdir(parents=True, exist_ok=True)
+    output_pdf_path = OUTPUT_SLIDES_DIR / f"{video_stem(video_path)}.pdf"
     print('output_folder_screenshot_path', output_folder_screenshot_path)
     print('output_pdf_path', output_pdf_path)
     print('converting images to pdf..')
+    png_files = sorted(glob.glob(os.path.join(output_folder_screenshot_path, "*.png")))
+    if not png_files:
+        raise FileNotFoundError(f'no PNG screenshots found in {output_folder_screenshot_path}')
     with open(output_pdf_path, "wb") as f:
-        f.write(img2pdf.convert(sorted(glob.glob(f"{output_folder_screenshot_path}/*.png"))))
+        f.write(img2pdf.convert(png_files))
     print('Pdf Created!')
     print('pdf saved at', output_pdf_path)
 
@@ -157,4 +176,4 @@ if __name__ == "__main__":
             print('please enter a valid choice')
 
     if choice == 'y':
-        convert_screenshots_to_pdf(output_folder_screenshot_path)
+        convert_screenshots_to_pdf(video_path, output_folder_screenshot_path)
