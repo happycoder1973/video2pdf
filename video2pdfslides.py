@@ -1,4 +1,5 @@
 import os
+import stat
 import time
 import cv2
 import imutils
@@ -156,12 +157,59 @@ def detect_unique_screenshots(video_path, output_folder_screenshot_path, diff_th
     return 
 
 
+def _clear_readonly_and_retry(func, path, exc_info=None):
+    """shutil.rmtree callback: clear read-only bit and retry (common on Windows)."""
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
+def _rmtree_best_effort(path):
+    """Remove a directory tree; tolerate Windows/OneDrive locks where possible."""
+    path = Path(path)
+    if not path.exists():
+        return True
+
+    try:
+        shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+    except TypeError:
+        # Python < 3.12 uses onerror instead of onexc
+        shutil.rmtree(path, onerror=lambda f, p, e: _clear_readonly_and_retry(f, p, e))
+    except OSError:
+        pass
+
+    if not path.exists():
+        return True
+
+    # Fallback: delete children individually, then the folder.
+    for child in list(path.iterdir()):
+        try:
+            if child.is_dir():
+                _rmtree_best_effort(child)
+            else:
+                os.chmod(child, stat.S_IWRITE)
+                child.unlink()
+        except OSError as err:
+            print(f'warning: could not remove {child}: {err}')
+
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        path.rmdir()
+    except OSError:
+        pass
+
+    return not path.exists()
+
+
 def initialize_output_folder(video_path):
     '''Clean the per-video output folder if already exists'''
     stem = video_stem(video_path)
     if not stem:
         raise ValueError(f'unable to derive output name from video path: {video_path}')
 
+    OUTPUT_SLIDES_DIR.mkdir(parents=True, exist_ok=True)
     output_folder_screenshot_path = OUTPUT_SLIDES_DIR / stem
 
     # Never delete the top-level output directory itself.
@@ -169,7 +217,24 @@ def initialize_output_folder(video_path):
         raise ValueError(f'refusing to delete top-level output directory for path: {video_path}')
 
     if output_folder_screenshot_path.exists():
-        shutil.rmtree(output_folder_screenshot_path)
+        removed = _rmtree_best_effort(output_folder_screenshot_path)
+        if not removed:
+            # OneDrive/Explorer may keep the folder locked; reuse if empty,
+            # otherwise fall back to a unique sibling directory.
+            remaining = list(output_folder_screenshot_path.iterdir())
+            if remaining:
+                alt = OUTPUT_SLIDES_DIR / f"{stem}_{int(time.time())}"
+                alt.mkdir(parents=True, exist_ok=True)
+                print(
+                    f'warning: could not clear locked folder '
+                    f'{output_folder_screenshot_path}; using {alt}'
+                )
+                output_folder_screenshot_path = alt
+            else:
+                print(
+                    f'warning: could not recreate '
+                    f'{output_folder_screenshot_path}; reusing existing folder'
+                )
 
     output_folder_screenshot_path.mkdir(parents=True, exist_ok=True)
     print('initialized output folder', output_folder_screenshot_path)
