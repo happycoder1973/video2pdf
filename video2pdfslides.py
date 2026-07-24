@@ -1,4 +1,6 @@
+import hashlib
 import os
+import re
 import stat
 import time
 import cv2
@@ -12,12 +14,57 @@ from pathlib import Path
 ############# Define constants
 
 OUTPUT_SLIDES_DIR = Path("output")
+# Keep folder/PDF names short enough for OneDrive/Windows MAX_PATH limits.
+MAX_OUTPUT_NAME_LEN = 60
 
 
 def video_stem(video_path):
     """Return the video filename without extension (Windows-safe)."""
     # Normalize separators so paths like .\\input\\file.mp4 work on all OSes.
     return Path(str(video_path).replace("\\", "/")).stem
+
+
+def sanitize_output_name(stem):
+    """Make a short, filesystem-safe output name from a video stem."""
+    raw = str(stem).strip()
+    name = raw
+    # Normalize common unicode dashes/spaces that break OpenCV/Windows paths.
+    name = name.replace("–", "-").replace("—", "-").replace("−", "-")
+    name = name.replace("\u00a0", " ")
+    # Remove characters that are invalid or awkward in Windows paths.
+    name = re.sub(r'[<>:"/\\|?*#]+', "", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    changed = name != raw
+    if not name:
+        name = "video"
+        changed = True
+
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+    max_base = max(8, MAX_OUTPUT_NAME_LEN - 9)  # room for "_" + 8-char hash
+    if len(name) > max_base:
+        name = name[:max_base].rstrip(" .-_")
+        return f"{name}_{digest}"
+    if changed:
+        return f"{name}_{digest}"
+    return name
+
+
+def save_image(path, image):
+    """
+    Save an image with Unicode-safe I/O.
+
+    cv2.imwrite() often fails silently on Windows with non-ASCII / special paths.
+    Encoding first and writing bytes via pathlib avoids that.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ok, buffer = cv2.imencode(".png", image)
+    if not ok:
+        raise IOError(f"failed to encode PNG for {path}")
+    path.write_bytes(buffer.tobytes())
+    if not path.is_file() or path.stat().st_size == 0:
+        raise IOError(f"failed to write PNG to {path}")
+    return str(path)
 
 FRAME_RATE = 3                   # no.of frames per second that needs to be processed, fewer the count faster the speed
 WARMUP = FRAME_RATE              # initial number of frames to be skipped
@@ -137,12 +184,12 @@ def detect_unique_screenshots(video_path, output_folder_screenshot_path, diff_th
 
             filename = f"{screenshoots_count:03}_{round(frame_time/60, 2)}.png"
 
-            path = os.path.join(output_folder_screenshot_path, filename)
+            path = Path(output_folder_screenshot_path) / filename
             if diff is not None:
                 print(f"saving {path} (diff={diff:.2f})")
             else:
                 print(f"saving {path}")
-            cv2.imwrite(path, orig)
+            save_image(path, orig)
             last_fingerprint = fingerprint
             screenshoots_count += 1
 
@@ -154,7 +201,12 @@ def detect_unique_screenshots(video_path, output_folder_screenshot_path, diff_th
     print(f'{screenshoots_count} screenshots Captured!')
     print(f'{skipped_duplicates} near-duplicate candidates skipped')
     print(f'Time taken {time.time()-start_time}s')
-    return 
+    if screenshoots_count == 0:
+        raise RuntimeError(
+            "no screenshots were saved; try lowering --diff-threshold "
+            "or adjusting MIN_PERCENT/MAX_PERCENT"
+        )
+    return screenshoots_count
 
 
 def _clear_readonly_and_retry(func, path, exc_info=None):
@@ -209,12 +261,16 @@ def initialize_output_folder(video_path):
     if not stem:
         raise ValueError(f'unable to derive output name from video path: {video_path}')
 
+    output_name = sanitize_output_name(stem)
     OUTPUT_SLIDES_DIR.mkdir(parents=True, exist_ok=True)
-    output_folder_screenshot_path = OUTPUT_SLIDES_DIR / stem
+    output_folder_screenshot_path = (OUTPUT_SLIDES_DIR / output_name).resolve()
 
     # Never delete the top-level output directory itself.
-    if output_folder_screenshot_path.resolve() == OUTPUT_SLIDES_DIR.resolve():
+    if output_folder_screenshot_path == OUTPUT_SLIDES_DIR.resolve():
         raise ValueError(f'refusing to delete top-level output directory for path: {video_path}')
+
+    if stem != output_name:
+        print(f'using shortened output name: {output_name}')
 
     if output_folder_screenshot_path.exists():
         removed = _rmtree_best_effort(output_folder_screenshot_path)
@@ -223,13 +279,13 @@ def initialize_output_folder(video_path):
             # otherwise fall back to a unique sibling directory.
             remaining = list(output_folder_screenshot_path.iterdir())
             if remaining:
-                alt = OUTPUT_SLIDES_DIR / f"{stem}_{int(time.time())}"
+                alt = OUTPUT_SLIDES_DIR / f"{output_name}_{int(time.time())}"
                 alt.mkdir(parents=True, exist_ok=True)
                 print(
                     f'warning: could not clear locked folder '
                     f'{output_folder_screenshot_path}; using {alt}'
                 )
-                output_folder_screenshot_path = alt
+                output_folder_screenshot_path = alt.resolve()
             else:
                 print(
                     f'warning: could not recreate '
@@ -238,18 +294,21 @@ def initialize_output_folder(video_path):
 
     output_folder_screenshot_path.mkdir(parents=True, exist_ok=True)
     print('initialized output folder', output_folder_screenshot_path)
-    return str(output_folder_screenshot_path)
+    return str(output_folder_screenshot_path), output_name
 
 
-def convert_screenshots_to_pdf(video_path, output_folder_screenshot_path):
+def convert_screenshots_to_pdf(output_name, output_folder_screenshot_path):
     OUTPUT_SLIDES_DIR.mkdir(parents=True, exist_ok=True)
-    output_pdf_path = OUTPUT_SLIDES_DIR / f"{video_stem(video_path)}.pdf"
+    output_pdf_path = (OUTPUT_SLIDES_DIR / f"{output_name}.pdf").resolve()
     print('output_folder_screenshot_path', output_folder_screenshot_path)
     print('output_pdf_path', output_pdf_path)
     print('converting images to pdf..')
     png_files = sorted(glob.glob(os.path.join(output_folder_screenshot_path, "*.png")))
     if not png_files:
-        raise FileNotFoundError(f'no PNG screenshots found in {output_folder_screenshot_path}')
+        raise FileNotFoundError(
+            f'no PNG screenshots found in {output_folder_screenshot_path}. '
+            'OpenCV may have failed to write files (long/special path).'
+        )
     with open(output_pdf_path, "wb") as f:
         f.write(img2pdf.convert(png_files))
     print('Pdf Created!')
@@ -280,7 +339,7 @@ if __name__ == "__main__":
     video_path = args.video_path
 
     print('video_path', video_path)
-    output_folder_screenshot_path = initialize_output_folder(video_path)
+    output_folder_screenshot_path, output_name = initialize_output_folder(video_path)
     detect_unique_screenshots(
         video_path,
         output_folder_screenshot_path,
@@ -297,4 +356,4 @@ if __name__ == "__main__":
             print('please enter a valid choice')
 
     if choice == 'y':
-        convert_screenshots_to_pdf(video_path, output_folder_screenshot_path)
+        convert_screenshots_to_pdf(output_name, output_folder_screenshot_path)
